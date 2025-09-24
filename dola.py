@@ -1,0 +1,455 @@
+import argparse
+import logging
+import os
+
+import torch
+from accelerate.utils import convert_outputs_to_fp32
+from transformers import (
+    CONFIG_MAPPING,
+    MODEL_MAPPING,
+    AutoConfig,
+    AutoModelForCausalLM,
+    AutoModelForSeq2SeqLM,
+    AutoTokenizer,
+)
+
+from transformers.generation.utils import _relative_top_filter
+from termcolor import colored
+import json
+import torch
+import torch.nn.functional as F
+
+from huggingface_hub import login
+login(token="")
+
+logger = logging.getLogger(__name__)
+MODEL_CONFIG_CLASSES = list(MODEL_MAPPING.keys())
+MODEL_TYPES = tuple(conf.model_type for conf in MODEL_CONFIG_CLASSES)
+
+def set_seed(seed):
+    import random
+    import numpy as np
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)  # if using CUDA
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+
+
+def logits_sampling_projection(logits, top_p, one_hot_value):
+    assert len(logits.size()) == 3
+
+    # get top-p indices
+    probs = torch.nn.functional.softmax(logits, dim=-1)
+    sorted_probs, indices = torch.sort(probs, dim=-1, descending=True)
+    cum_sum_probs = torch.cumsum(sorted_probs, dim=-1)
+    nucleus = cum_sum_probs < top_p
+    nucleus = torch.cat([nucleus.new_ones(nucleus.shape[:-1] + (1,)), nucleus[..., :-1]], dim=-1)
+    valid_indices = nucleus.scatter(2, indices, nucleus)
+
+    filtered_logits = logits.masked_fill(valid_indices == 0, torch.finfo(logits.dtype).min)
+    m = torch.distributions.categorical.Categorical(logits=filtered_logits)
+    selected = m.sample()
+    return (2 * one_hot_value * torch.nn.functional.one_hot(selected, logits.size(2)) - one_hot_value)
+
+
+def filter_logits_top_p(logits, top_p):
+    assert len(logits.size()) == 3
+
+    #* get top-p indices
+    probs = torch.nn.functional.softmax(logits, dim=-1)
+    sorted_probs, indices = torch.sort(probs, dim=-1, descending=True)
+    cum_sum_probs = torch.cumsum(sorted_probs, dim=-1)
+    nucleus = cum_sum_probs < top_p
+    nucleus = torch.cat([nucleus.new_ones(nucleus.shape[:-1] + (1,)), nucleus[..., :-1]], dim=-1)
+    valid_indices = nucleus.scatter(2, indices, nucleus)
+
+    filtered_logits = logits.masked_fill(valid_indices == 0, -1000)
+    return filtered_logits
+
+
+def decode(args, batch_input_ids, dec_depth, model:AutoModelForCausalLM, tokenizer):
+    batch_size = args.per_device_eval_batch_size #* Default=1
+    
+    assert batch_input_ids.size(1) == args.context_size
+    assert args.decode_truncate_len >= 0
+    assert (args.max_seq_length - args.context_size - args.decode_truncate_len) % dec_depth == 0
+    
+    unit_seq_len = int((args.max_seq_length - args.context_size - args.decode_truncate_len) / dec_depth)
+    if args.context_size > 0:
+        unit_context_input_ids = batch_input_ids[:, :args.context_size].clone()
+    else:
+        raise ValueError("context cannot be none")
+   
+    history_decode_ids = None
+    past_key_values = None #* necessary for causal models
+    
+    model_kwargs = None
+
+    for _i in range(dec_depth):
+        if args.model_category == 'causal':
+            model_inputs = gen_model_inputs(past_key_values, unit_context_input_ids)
+            outputs = model(
+                **model_inputs,
+                return_dict=True,
+                output_attentions=None,
+                output_hidden_states=True,
+            )
+
+            lm_head = model.get_output_embeddings()
+            final_logits = outputs.logits[:, -1, :]
+            candidate_premature_logits = {}
+            final_layer = model.config.num_hidden_layers
+            candidate_premature_layers = range(2, final_layer)
+            for candidate_premature_layer in candidate_premature_layers:
+                hidden_state = outputs.hidden_states[candidate_premature_layer][:, -1, :].to(lm_head.weight.dtype)  # match input to current fp16 weights
+                logits = lm_head(hidden_state)
+                candidate_premature_logits[candidate_premature_layer] = logits.float()  # upcast to float32
+
+        else:
+            raise ValueError("model category not supported")
+
+        score = get_dola_logits(candidate_premature_layers, candidate_premature_logits, final_logits)[:, None, :].clone().contiguous()
+        score = filter_logits_top_p(score, top_p=args.filter_top_p)
+        projected_logits = logits_sampling_projection(score, top_p=args.projection_top_p, one_hot_value=args.one_hot_value)
+
+        simplex = torch.nn.functional.softmax(projected_logits, dim=-1)
+        real_token_ids_list = torch.argmax(simplex, dim=-1).view(batch_size, unit_seq_len)
+
+        if args.model_category == 'causal':
+            unit_context_input_ids = torch.cat((unit_context_input_ids, real_token_ids_list), dim=1) #? not really necessary but keeping
+
+        if history_decode_ids is None:
+            history_decode_ids = real_token_ids_list
+        else:
+            history_decode_ids = torch.cat((history_decode_ids, real_token_ids_list), dim=1)
+
+        if args.model_category == 'causal':
+            past_key_values = outputs.past_key_values
+        elif args.model_category == 'seq2seq':
+            model_kwargs["past_key_values"] = outputs.past_key_values
+
+        # HACK: stop when seeing eos token, but asserting batch size is 1, unit_seq_len is 1, optimize later
+        assert real_token_ids_list.size(0) == 1
+        assert real_token_ids_list.size(1) == 1
+        if real_token_ids_list[0][-1] == model.generation_config.eos_token_id:
+            break
+
+    if args.context_size > 0:
+        init_context_input_ids = batch_input_ids[:, :args.context_size].clone()
+        context_sequences = tokenizer.batch_decode(init_context_input_ids.detach().to('cpu'))#, skip_special_tokens=True)
+    else:
+        init_context_input_ids = None
+        context_sequences = None
+    sampled_sequences = tokenizer.batch_decode(history_decode_ids.clone().detach().to('cpu'), skip_special_tokens=True)
+    logger.info(f"context: {context_sequences}")
+    logger.info(f"sampled: {colored(str(sampled_sequences), 'red')}")
+
+    return history_decode_ids, init_context_input_ids, None, sampled_sequences, context_sequences, None
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Finetune a transformers model on a Masked Language Modeling task")
+    parser.add_argument(
+        "--model_name_or_path",
+        type=str,
+        help="Path to pretrained model or model identifier from huggingface.co/models.",
+        required=True,
+    )
+    parser.add_argument(
+        "--config_name",
+        type=str,
+        default=None,
+        help="Pretrained config name or path if not the same as model_name",
+    )
+    parser.add_argument(
+        "--tokenizer_name",
+        type=str,
+        default=None,
+        help="Pretrained tokenizer name or path if not the same as model_name",
+    )
+    parser.add_argument(
+        "--use_slow_tokenizer",
+        action="store_true",
+        help="If passed, will use a slow tokenizer (not backed by the 🤗 Tokenizers library).",
+    )
+    parser.add_argument(
+        "--per_device_eval_batch_size",
+        type=int,
+        default=1,
+        help="Batch size (per device) for the evaluation dataloader.",
+    )
+    parser.add_argument("--output_dir", type=str, default=None, help="Where to store the final model.")
+    parser.add_argument("--seed", type=int, default=None, help="A seed for reproducible training.")
+    parser.add_argument(
+        "--model_type",
+        type=str,
+        default=None,
+        help="Model type to use if training from scratch.",
+        choices=MODEL_TYPES,
+    )
+    parser.add_argument(
+        "--max_seq_length",
+        type=int,
+        default=None,
+        help="The maximum total input sequence length after tokenization. Sequences longer than this will be truncated.",
+    )
+    parser.add_argument("--init_blank_language_model", action="store_true", help="Whether or not to use a completely blank LM.")
+    parser.add_argument(
+        "--file_mode", type=str, default="", help="",
+    )
+    parser.add_argument(
+        "--train_mode", type=str, default="", help="",
+    )
+    parser.add_argument(
+        "--decode_truncate_len", type=int, default=50, help="",
+    ) # how many to cut from right
+    parser.add_argument(
+        "--decode_depth", type=int, default=2, help="",
+    )
+    parser.add_argument(
+        "--projection_top_p", type=float, default=0.2, help="",
+    )
+    parser.add_argument(
+        "--filter_top_p", type=float, default=1.0, help="",
+    )
+    parser.add_argument(
+        "--filter_top_p_prior", type=float, default=1.0, help="",
+    )
+    parser.add_argument("--big_model_inference", type=str, default="no")
+    args = parser.parse_args()
+
+    return args
+
+
+def main():
+    args = parse_args()
+    print(args.projection_top_p)
+    logging.basicConfig(
+        format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
+        datefmt="%m/%d/%Y %H:%M:%S",
+        level=logging.INFO,
+    )
+
+    if args.seed is not None:
+        set_seed(args.seed)
+
+    if args.train_mode == "decode":
+        if len(args.model_name_or_path.split('|')) > 1:
+            main_model_name = args.model_name_or_path.split('|')[0]
+            fallback_model_name = args.model_name_or_path.split('|')[1]
+            args.model_name_or_path = main_model_name
+            args.orig_model_name_or_path = fallback_model_name
+        else:
+            args.orig_model_name_or_path = args.model_name_or_path
+    else:
+        raise ValueError("training should be in a separate file (irrelevant in context-aware decoding)")
+
+    args.file_mode = args.file_mode.split('|')
+    assert args.file_mode[0] == "fin"
+    assert os.path.exists(args.file_mode[1])
+    fin_path = args.file_mode[1] #* Path to the test data
+    fin_data = []
+    with open(fin_path, 'r', encoding='utf-8') as f:
+        for line in f:
+            proc_line = line.strip()
+            if proc_line:
+                entry = json.loads(proc_line)
+                if entry.get('assigned_process') == 0:
+                    fin_data.append(entry)
+    
+    if args.config_name:
+        config = AutoConfig.from_pretrained(args.config_name)
+    elif args.model_name_or_path:
+        if 'llama' in args.model_name_or_path.lower():
+            from transformers import LlamaConfig
+            config = LlamaConfig.from_pretrained(args.model_name_or_path)
+        else:
+            config = AutoConfig.from_pretrained(args.model_name_or_path)
+    else:
+        config = CONFIG_MAPPING[args.model_type]()
+        logger.warning("You are instantiating a new config instance from scratch.")
+
+    if 'neox' in args.model_name_or_path.lower(): #* gpt-neox doesn't have a slow tokenizer, use GPTNeoXTokenizerFast
+        from transformers import GPTNeoXTokenizerFast
+        tokenizer = GPTNeoXTokenizerFast.from_pretrained(args.model_name_or_path)
+    elif 'llama' in args.model_name_or_path.lower():
+        tokenizer = AutoTokenizer.from_pretrained(args.model_name_or_path)
+    else:
+        assert args.use_slow_tokenizer == True 
+        if args.tokenizer_name:
+            tokenizer = AutoTokenizer.from_pretrained(args.tokenizer_name, use_fast=not args.use_slow_tokenizer)
+        elif args.model_name_or_path:
+            tokenizer = AutoTokenizer.from_pretrained(args.model_name_or_path, use_fast=not args.use_slow_tokenizer)
+        else:
+            raise ValueError(
+                "You are instantiating a new tokenizer from scratch. This is not supported by this script."
+                "You can do it from another script, save it, and load it from here, using --tokenizer_name."
+            )
+
+    if args.init_blank_language_model:
+        raise ValueError("disabled")
+    elif args.model_name_or_path:
+        if 't5' in args.model_name_or_path.lower() or 'tk' in args.model_name_or_path.lower():
+            raise NotImplementedError
+            model = AutoModelForSeq2SeqLM.from_pretrained(
+                args.model_name_or_path,
+                from_tf=bool(".ckpt" in args.model_name_or_path),
+                config=config,
+                ignore_mismatched_sizes=False,
+                torch_dtype=torch.float16,
+            )
+            args.model_category = 'seq2seq'
+            model = model.to(accelerator.device)
+        else:
+            if 'llama' in args.model_name_or_path.lower():
+                from transformers import LlamaForCausalLM
+                model = LlamaForCausalLM.from_pretrained(
+                    args.model_name_or_path,
+                    torch_dtype=torch.float16,
+                )
+                
+            else:
+                model = AutoModelForCausalLM.from_pretrained(
+                    args.model_name_or_path,
+                    from_tf=bool(".ckpt" in args.model_name_or_path),
+                    config=config,
+                    ignore_mismatched_sizes=False,
+                    torch_dtype=torch.float16, 
+                )
+
+            args.model_category = 'causal'
+        
+        model = model.to('cuda')
+        model.forward = torch.cuda.amp.autocast(dtype=torch.float16)(model.forward) # referred to https://github.com/huggingface/accelerate/blob/38fd30e764ea87ef86e7d69fcba559c3605925b1/src/accelerate/accelerator.py#L1138
+        model.forward = convert_outputs_to_fp32(model.forward)
+    else:
+        raise ValueError("specify --init_blank_language_model")
+
+    model.resize_token_embeddings(len(tokenizer))
+
+    logger.info(f"model size: {sum(p.numel() for p in model.parameters())}")
+    vocab_size = model.get_input_embeddings().weight.size(0)
+    hidden_size = model.get_input_embeddings().weight.size(1)
+    one_hot_value = 5.0 #? unused
+
+    #*******************************************************
+
+    #* change the output file name later
+    out_json_fn = f"{fin_path}.dola.output_topp{args.projection_top_p}_genlen{args.decode_depth}.jsonl"
+    with open(out_json_fn, 'w') as f:
+        f.write('placeholder, program not finished ...\n')
+
+    args.tokenizer = tokenizer
+
+    if args.train_mode == "decode":
+        model.eval()
+
+        args.one_hot_value = one_hot_value
+        args.vocab_size = vocab_size
+        args.hidden_size = hidden_size
+
+        export_list = []
+        args.orig_decode_truncate_len = args.decode_truncate_len
+        with torch.no_grad():
+            for _fd in fin_data: #! only support batch size 1 for now since the context size can be different across lines
+                ctx_field_name = 'context_string'
+                assert ctx_field_name in _fd
+                assert args.per_device_eval_batch_size == 1
+
+                input_ids = torch.LongTensor(tokenizer.encode(_fd[ctx_field_name], add_special_tokens=True)).unsqueeze(0).to('cuda')
+                args.context_size = input_ids.size(1)
+                args.decode_truncate_len = args.orig_decode_truncate_len - args.context_size #* this compensates for the unknown input context size
+
+                if 'filter_p' in _fd: #* token filtering
+                    args.filter_top_p = _fd['filter_p']
+                if 'filter_p_prior' in _fd:
+                    args.filter_top_p_prior = _fd['filter_p_prior']
+
+                if args.decode_truncate_len < 0: #* skipping very long examples
+                    continue
+                logger.info(f"idx: {_fd['input_index']}")
+
+                repeat_sample = 1 #* change here manually if necessary
+                for _r in range(repeat_sample):
+                    history_decode_ids, _, _, sampled_sequences, _, _ = \
+                        decode(args, input_ids, args.decode_depth, model, tokenizer)
+                    if _r == 0: #* first sample
+                        #* export to jsonl
+                        for _i in range(args.per_device_eval_batch_size):
+                            export_dict = dict()
+                            export_dict['tokens'] = [history_decode_ids.tolist()[_i]]
+                            export_dict['string'] = [sampled_sequences[_i]]
+                            export_dict['assigned_process'] = _fd['assigned_process']
+                            export_dict['assigned_model'] = args.model_name_or_path
+                            export_dict['output_index'] = len(export_list)
+                            export_dict['input_index'] = _fd['input_index']
+                            export_list.append(export_dict)
+                    else:
+                        for _i in range(args.per_device_eval_batch_size):
+                            export_list[-(args.per_device_eval_batch_size - _i)]['tokens'].append(history_decode_ids.tolist()[_i])
+                            export_list[-(args.per_device_eval_batch_size - _i)]['string'].append(sampled_sequences[_i])
+
+        if os.path.exists(out_json_fn):
+            os.remove(out_json_fn)
+            logger.info(f"Cleaning existing {out_json_fn}")
+        with open(out_json_fn, mode="w") as f_out: #* use mode 'a' if several processes are writing to the same file
+            for export in export_list:
+                f_out.write(json.dumps(export))
+                f_out.write("\n")
+
+def gen_model_inputs(past_key_values, input_ids):
+    if past_key_values is not None:
+        input_ids = input_ids[:, -1:]
+
+    model_inputs = {
+        "input_ids": input_ids,
+        "position_ids": None,
+        "past_key_values": past_key_values,
+        "use_cache": None,
+        "attention_mask": None,
+    }
+    
+    return model_inputs
+
+def get_dola_logits(candidate_premature_layers, candidate_premature_logits, final_logits):
+
+    # 1. Stacking all premature_layers into a new dimension
+    stacked_premature_layers = torch.stack([candidate_premature_logits[i] for i in candidate_premature_layers], dim=0)
+
+    # 2. Calculate the softmax values for mature_layer and all premature_layers
+    # shape: (batch_size, vocab_size)
+    softmax_mature_layer = F.softmax(final_logits, dim=-1)
+    # shape: (num_premature_layers, batch_size, vocab_size)
+    softmax_premature_layers = F.softmax(stacked_premature_layers, dim=-1)
+
+    # 3. Calculate the average distribution
+    # shape: (num_premature_layers, batch_size, vocab_size)
+    avg_dist = 0.5 * (softmax_mature_layer[None, :, :] + softmax_premature_layers)
+
+    # 4. Calculate log-softmax for the KL divergence
+    # shape: (batch_size, vocab_size)
+    log_softmax_mature_layer = F.log_softmax(final_logits, dim=-1)
+    # shape: (num_premature_layers, batch_size, vocab_size)
+    log_softmax_premature_layers = F.log_softmax(stacked_premature_layers, dim=-1)
+
+    # 5. Calculate the KL divergences and then the JS divergences
+    # shape: (num_premature_layers, batch_size)
+    kl1 = F.kl_div(log_softmax_mature_layer[None, :, :], avg_dist, reduction="none").mean(-1)
+    # shape: (num_premature_layers, batch_size)
+    kl2 = F.kl_div(log_softmax_premature_layers, avg_dist, reduction="none").mean(-1)
+    js_divs = 0.5 * (kl1 + kl2)  # shape: (num_premature_layers, batch_size)
+
+    # 6. Reduce the batchmean
+    js_divs = js_divs.mean(-1)  # shape: (num_premature_layers,)
+    premature_layer = candidate_premature_layers[int(js_divs.argmax().cpu().item())]
+
+    base_logits = candidate_premature_logits[premature_layer]
+    
+    final_logits, base_logits = _relative_top_filter(final_logits, base_logits)
+    logits = final_logits - base_logits
+    return logits
+
+if __name__ == "__main__":
+    main()
